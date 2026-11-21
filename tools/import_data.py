@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Swaidi (trading as A.T.Grep). See LICENSE.md.
 """Command-line version of File > Import References and Keywords.
 
 Usage (run from the project folder, with GrepMail closed):

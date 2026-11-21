@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Swaidi (trading as A.T.Grep). See LICENSE.md.
 """Reads References, Keywords and Exclusion words from another file so they can be imported
 into GrepMail.db. No GUI and no dependence on grepmail.py.
 

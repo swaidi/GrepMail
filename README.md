@@ -55,4 +55,9 @@ GrepMail checks the latest GitHub release once a day (Settings > Startup turns i
 Supported files: Excel (`.xlsx`, `.xlsm`) with or without a header row, CSV, and another `GrepMail.db`. Without a header row, columns are read as Reference, Local Path, Mail Folder, Deadline. A reference with no mail folder is imported as *Inbox Only*. `tools/import_data.py` offers the same import from the command line.
 
 ## License
-GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later). See the `LICENSE` file.
+Copyright © 2026 Swaidi (trading as A.T.Grep).
+
+Free for **individuals** for personal, non-commercial use. Use by any **organization** (company,
+small business, government body, charity or school), commercial use, distributing changed versions
+and reusing the code need written approval and may involve fees. See [LICENSE.md](LICENSE.md).
+To ask, open an [issue](https://github.com/swaidi/GrepMail/issues) or email dev.oasis006@passmail.net.

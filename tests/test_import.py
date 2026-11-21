@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Swaidi (trading as A.T.Grep). See LICENSE.md.
 import os
 import sys
 import tempfile

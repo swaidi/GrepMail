@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Swaidi (trading as A.T.Grep). See LICENSE.md.
 """
 GrepMail  (v2.0)
 ================
@@ -2404,7 +2404,7 @@ class App(tb.Window):
     # ----- updates -----
     def _about(self):
         messagebox.showinfo("About GrepMail", "GrepMail %s\n\nSaves tender attachments from your mailbox "
-                            "into one folder per reference.\nLicense: AGPL-3.0-or-later\n"
+                            "into one folder per reference.\nFree for personal use; business use needs approval\n"
                             "https://github.com/%s" % (APP_VERSION, gm_update.REPO))
 
     def _check_updates(self, manual=False):

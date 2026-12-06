@@ -73,6 +73,8 @@ import gm_security
 import gm_mail
 import gm_update
 import gm_import
+import gm_projects
+import gm_projectui
 
 try:  # pywin32 needs this module when it converts Outlook dates
     import win32timezone  # noqa: F401
@@ -83,7 +85,7 @@ except Exception:
 # CONSTANTS
 # =========================================================
 APP_TITLE = "GrepMail"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 INBOX_TOKEN = "(Inbox)"   # stored as the Mail Folder when only the Inbox is read
 
 SHEET_TENDERS = "References"
@@ -95,6 +97,7 @@ SHEET_OFFERS = "SavedFiles"
 SHEET_UNMATCHED = "Unmatched"
 SHEET_SUMMARY = "Summary"
 SHEET_CUSTOM = "CustomLog"
+SHEET_LINKS = "ProjectLinks"      # only exists when project management has been turned on
 
 SCOPE_SUB = "Subfolders"
 SCOPE_SUB_INBOX = "Subfolders And Inbox"
@@ -522,6 +525,12 @@ class Config:
         self.check_updates = True
         self.skipped_version = ""
         self.update_snooze_until = ""     # ISO time; no automatic prompt before it
+        self.hover_tips = True            # short explanations when the pointer rests on a control
+        self.show_guide = True            # Quick Start Guide after a new database is created
+        self.pm_enabled = False           # project management is off until the user turns it on
+        self.pm_fields = True             # parts of it (each needs the one before it)
+        self.pm_links = True
+        self.pm_cpm = True
         self.last_check = {"inbox": None, "sent": None}
         self.session_password = ""      # only kept in memory
         self._load()
@@ -529,7 +538,8 @@ class Config:
     _SIMPLE = ("db_path", "poll_seconds", "warn_days", "hint_regex", "hint_phrases", "toasts",
                "scan_root", "theme", "provider", "imap", "separators", "custom_separator", "file_format",
                "custom_fields", "custom_filter", "scan_enabled", "require_scan", "macro_mode",
-               "mark_web", "auto_monitor", "check_updates", "skipped_version", "update_snooze_until")
+               "mark_web", "auto_monitor", "check_updates", "skipped_version", "update_snooze_until",
+               "hover_tips", "show_guide", "pm_enabled", "pm_fields", "pm_links", "pm_cpm")
 
     def _load(self):
         d = None
@@ -557,6 +567,16 @@ class Config:
         if not isinstance(self.separators, list):
             self.separators = list(DEFAULT_SEPARATORS)
         self.custom_separator = s(self.custom_separator)
+
+    def pm_on(self, part="fields"):
+        """Is a project-management part active? part: fields, links or cpm (each needs the one before)."""
+        if not self.pm_enabled or not self.pm_fields:
+            return False
+        if part == "fields":
+            return True
+        if part == "links":
+            return bool(self.pm_links)
+        return bool(self.pm_links and self.pm_cpm)
 
     def active_separators(self):
         return normalize_separators(list(self.separators) + [self.custom_separator])
@@ -661,6 +681,7 @@ class GrepDB:
         self._export_timer = None
         self._closed = False
         self.export_error = ""
+        self.project_view = False   # True: the Excel view also shows the project columns
         self.con = None
         if create:
             if os.path.exists(path) or os.path.exists(self.view_path):
@@ -810,9 +831,17 @@ class GrepDB:
         view is open in Excel."""
         with self.lock:
             data = {}
-            for name in SCHEMA:
-                cur = self.con.execute('SELECT * FROM "%s" ORDER BY id' % name)
-                data[name] = ([d[0] for d in cur.description][1:], [r[1:] for r in cur.fetchall()])
+            names = list(SCHEMA)
+            if self.project_view and self._columns(SHEET_LINKS):
+                names.append(SHEET_LINKS)
+            for name in names:
+                cols = self._columns(name)
+                if name == SHEET_TENDERS:      # project columns appear only when they are turned on
+                    keep = SCHEMA[SHEET_TENDERS] + (gm_projects.PROJECT_COLUMNS if self.project_view else [])
+                    cols = [c for c in cols if c in keep]
+                cur = self.con.execute('SELECT %s FROM "%s" ORDER BY id'
+                                       % (", ".join('"%s"' % c for c in cols), name))
+                data[name] = (cols, [list(r) for r in cur.fetchall()])
         wb = Workbook()
         wb.remove(wb.active)
         for name, (heads, rows) in data.items():
@@ -905,8 +934,102 @@ class GrepDB:
         self._modify(f)
 
     def delete_tender(self, ref):
-        self._modify(lambda wb: self._delete_where(
-            wb, SHEET_TENDERS, "Reference", lambda v: v.upper() == ref.upper()))
+        def f(wb):
+            self._delete_where(wb, SHEET_TENDERS, "Reference", lambda v: v.upper() == ref.upper())
+            for col in ("Reference", "LinkedTo"):      # links to or from it go too
+                self._delete_where(wb, SHEET_LINKS, col, lambda v: v.upper() == ref.upper())
+        self._modify(f)
+
+    # ---------- project management (optional; nothing here runs unless it is turned on) ----------
+    def enable_project_columns(self):
+        """Adds the optional project columns and the links table. Existing data is never changed."""
+        with self.lock:
+            have = self._columns(SHEET_TENDERS)
+            for col in gm_projects.PROJECT_COLUMNS:
+                if col not in have:
+                    self.con.execute('ALTER TABLE "%s" ADD COLUMN "%s"' % (SHEET_TENDERS, col))
+            if not self._columns(SHEET_LINKS):
+                self.con.execute('CREATE TABLE IF NOT EXISTS "%s" (id INTEGER PRIMARY KEY AUTOINCREMENT, '
+                                 '"Reference", "LinkType", "LinkedTo")' % SHEET_LINKS)
+            self.con.commit()
+
+    def list_projects(self):
+        """Every reference with its optional project fields (empty when they were never filled)."""
+        def f(wb):
+            out = []
+            for r in self._rows(wb, SHEET_TENDERS):
+                ref = s(r.get("Reference"))
+                if not ref:
+                    continue
+                scope = s(r.get("Scope"))
+                out.append({"Reference": ref, "LocalPath": s(r.get("LocalPath")), "MailFolder": s(r.get("MailFolder")),
+                            "Scope": scope if scope in SCOPES else SCOPE_SUB, "Deadline": date_str(r.get("Deadline")),
+                            "ProjectName": s(r.get("ProjectName")), "Owner": s(r.get("Owner")),
+                            "Category": s(r.get("Category")), "Status": gm_projects.clean_status(r.get("Status")),
+                            "Notes": s(r.get("Notes")), "StartDate": date_str(r.get("StartDate"))})
+            return out
+        return self._read(f)
+
+    def set_project_info(self, ref, info):
+        """Saves the optional fields of one reference."""
+        self.enable_project_columns()
+        start = s(info.get("StartDate"))
+        if start and parse_date(start) is None:
+            raise ValueError("Start date must be a date like 2026-12-31")
+        start = parse_date(start).isoformat() if start else ""
+        vals = {"ProjectName": s(info.get("ProjectName")), "Owner": s(info.get("Owner")),
+                "Category": s(info.get("Category")), "Status": gm_projects.clean_status(info.get("Status")),
+                "Notes": s(info.get("Notes")), "StartDate": start}
+
+        def f(wb):
+            for rid, cur, dl in self.con.execute('SELECT id, "Reference", "Deadline" FROM "%s"'
+                                                 % SHEET_TENDERS).fetchall():
+                if s(cur).upper() == ref.strip().upper():
+                    end = parse_date(dl)
+                    if start and end and parse_date(start) > end:
+                        raise ValueError("The start date is after the deadline.")
+                    self.con.execute('UPDATE "%s" SET %s WHERE id=?' % (
+                        SHEET_TENDERS, ", ".join('"%s"=?' % k for k in vals)), list(vals.values()) + [rid])
+                    return
+            raise ValueError("%s is not a reference." % ref)
+        self._modify(f)
+
+    def list_links(self):
+        """[(reference, link type, other reference)] - empty when links were never used."""
+        if not self._columns(SHEET_LINKS):
+            return []
+        rows = self._read(lambda wb: [(s(r.get("Reference")), s(r.get("LinkType")), s(r.get("LinkedTo")))
+                                      for r in self._rows(wb, SHEET_LINKS)])
+        return gm_projects.clean_links(rows)
+
+    def set_links(self, ref, links):
+        """Replaces the links that start at one reference. links = [(link type, other reference)]."""
+        self.enable_project_columns()
+        known = {r[0].upper(): r[0] for r in self.list_tenders()}
+        key = ref.strip().upper()
+        if key not in known:
+            raise ValueError("%s is not a reference." % ref)
+        own = known[key]
+        base = [l for l in self.list_links() if l[0].upper() != key]
+        new = []
+        for kind, to in links:
+            tkey = s(to).upper()
+            if tkey == key:
+                raise ValueError("A project cannot be linked to itself.")
+            if tkey not in known:
+                raise ValueError("%s is not a reference." % to)
+            if kind not in gm_projects.LINK_TYPES:
+                raise ValueError("Unknown link type: %s" % kind)
+            if kind == gm_projects.LINK_DEP and gm_projects.would_create_cycle(base + new, own, known[tkey]):
+                raise ValueError("%s already depends on %s, so this link would make a circle." % (known[tkey], own))
+            new.append((own, kind, known[tkey]))
+        new = gm_projects.clean_links(new)
+
+        def f(wb):
+            self._delete_where(wb, SHEET_LINKS, "Reference", lambda v: v.upper() == key)
+            for r, kind, to in new:
+                self._append(wb, SHEET_LINKS, {"Reference": r, "LinkType": kind, "LinkedTo": to})
+        self._modify(f)
 
     # ---------- exclusion words ----------
     def list_exclusions(self):
@@ -1921,6 +2044,7 @@ PAGES = [  # (group, key, label)
     ("SETUP", "keywords", "Body Keywords"),
     ("SETUP", "rules", "Subject Rules"),
     ("SETUP", "settings", "Settings"),
+    ("OVERVIEW", "dashboard", "Dashboard"),      # shown only when project management is on
     ("OVERVIEW", "summary", "Summary"),
     ("OVERVIEW", "offers", "Saved Files"),
     ("OVERVIEW", "unmatched", "Unmatched"),
@@ -1991,7 +2115,7 @@ class TableTab(ttk.Frame):
     """Filterable, zebra-striped table. Rows are dicts; `columns` picks what is shown."""
 
     def __init__(self, parent, columns, widths=None, refresh_cb=None, buttons=(),
-                 tag_fn=None, headings=None, on_double=None, row_height=28):
+                 tag_fn=None, headings=None, on_double=None, row_height=28, display=None):
         super().__init__(parent)
         self.columns, self.rows, self.iid_map, self.tag_fn = list(columns), [], {}, tag_fn
         top = ttk.Frame(self)
@@ -2001,8 +2125,11 @@ class TableTab(ttk.Frame):
             self._refresh_btn = ttk.Button(top, text="\u27f3 Refresh", command=self._click_refresh,
                                            bootstyle="secondary-outline")
             self._refresh_btn.pack(side="left", padx=(0, 6))
+        self.button_widgets = {}
         for text, cb, style in buttons:
-            ttk.Button(top, text=text, command=cb, bootstyle=style).pack(side="left", padx=(0, 6))
+            b = ttk.Button(top, text=text, command=cb, bootstyle=style)
+            b.pack(side="left", padx=(0, 6))
+            self.button_widgets[text] = b
         self.count_label = ttk.Label(top, text="", bootstyle="secondary")
         self.count_label.pack(side="right")
         self.filter_var = tk.StringVar()
@@ -2025,8 +2152,14 @@ class TableTab(ttk.Frame):
         for i, c in enumerate(self.columns):
             self.tree.heading(c, text=(headings or {}).get(c, c), anchor="w")
             self.tree.column(c, width=(widths[i] if widths else 120), anchor="w", minwidth=50)
+        if display:
+            self.tree.configure(displaycolumns=list(display))
         if on_double:
             self.tree.bind("<Double-1>", lambda e: on_double())
+
+    def show_columns(self, cols):
+        """Chooses which of the table's columns are visible."""
+        self.tree.configure(displaycolumns=list(cols))
 
     def _click_refresh(self):
         """Gives visible feedback: the button dims while refreshing and the time is shown."""
@@ -2124,6 +2257,7 @@ class App(tb.Window):
         self._build_menu()
         self._build_layout()
         self._apply_theme(theme)
+        self._apply_pm_mode()
         self.show_page("tenders")
         self._poll_queue()
         self.after(250, self._startup_database)
@@ -2165,6 +2299,8 @@ class App(tb.Window):
                 pass
         for t in self._tables:
             t.apply_palette(p)
+        if getattr(self, "dash", None) is not None:
+            self.dash.restyle()
         self._highlight_nav()
         self._set_status(self._status)
 
@@ -2182,6 +2318,8 @@ class App(tb.Window):
         filemenu.add_command(label="Exit", command=self._on_close)
         menubar.add_cascade(label="File", menu=filemenu)
         helpmenu = tk.Menu(menubar, tearoff=0)
+        helpmenu.add_command(label="Quick Start Guide...", command=self._quick_start)
+        helpmenu.add_separator()
         helpmenu.add_command(label="Check for Updates...", command=lambda: self._check_updates(manual=True))
         helpmenu.add_command(label="About GrepMail", command=self._about)
         menubar.add_cascade(label="Help", menu=helpmenu)
@@ -2319,10 +2457,17 @@ class App(tb.Window):
             messagebox.showerror("Database error", "Could not create the database:\n%s" % e)
             return False
         self.cfg.db_path = path
+        mode = self._mode_dialog()
+        self.cfg.pm_enabled = (mode == "pm")
+        if self.cfg.pm_enabled:
+            self.cfg.pm_fields = self.cfg.pm_links = self.cfg.pm_cpm = True
         self.cfg.save()
         self.db_label.config(text="Database:  " + path)
+        self._apply_pm_mode()
         self._refresh_all()
         self._after_db_open()
+        if self.cfg.show_guide:
+            self.after(300, self._quick_start)
         return True
 
     def _create_database_flow(self):
@@ -2390,6 +2535,7 @@ class App(tb.Window):
             gm_platform.open_path(self.db.view_path)
 
     def _after_db_open(self):
+        self._apply_pm_mode()
         try:
             self.db.set_custom_fields(self.cfg.custom_fields)
         except Exception:
@@ -2607,7 +2753,7 @@ class App(tb.Window):
         incl_excl = tk.BooleanVar(value=True)
         excl_chk = ttk.Checkbutton(footer, text="Also import the exclusion words", variable=incl_excl)
         win._keep_alive = (summary, kind_var, incl_excl)      # Tk variables vanish if Python frees them
-        plan = {}
+        plan = {"proj": {}}
 
         def fill():
             d = state["data"]
@@ -2617,7 +2763,7 @@ class App(tb.Window):
             for key in trees:
                 tree, _, _ = trees[key]
                 tree.delete(*tree.get_children())
-            plan["refs"], plan["kws"], plan["excl"] = [], [], []
+            plan["refs"], plan["kws"], plan["excl"], plan["proj"] = [], [], [], {}
             n_skip = 0
             for r in d["references"]:
                 ref, lp, folder, deadline, scope, err = plan_reference_import(r)
@@ -2628,6 +2774,9 @@ class App(tb.Window):
                     if not os.path.isdir(lp):
                         action += " (path not found here)"
                     plan["refs"].append((ref, lp, folder, deadline, scope))
+                    extra = {k: r.get(k, "") for k in gm_projects.PROJECT_COLUMNS if s(r.get(k))}
+                    if extra:
+                        plan["proj"][ref.upper()] = extra
                 trees["references"][0].insert("", "end", values=(
                     ref, lp, "(Inbox only)" if scope == SCOPE_INBOX else folder, deadline, action))
             for k in d["keywords"]:
@@ -2660,6 +2809,11 @@ class App(tb.Window):
             for ref, lp, folder, deadline, scope in plan["refs"]:
                 try:
                     self.db.add_or_update_tender(ref, lp, folder, deadline, scope)
+                    if self.cfg.pm_on("fields") and ref.upper() in plan["proj"]:
+                        cur = next((p for p in self.db.list_projects() if p["Reference"].upper() == ref.upper()), {})
+                        merged = {k: cur.get(k, "") for k in gm_projects.PROJECT_COLUMNS}
+                        merged.update(plan["proj"][ref.upper()])      # only the columns the file has
+                        self.db.set_project_info(ref, merged)
                     added_r += 1
                 except Exception as e:
                     problems.append("%s: %s" % (ref, e))
@@ -2726,6 +2880,7 @@ class App(tb.Window):
         self.start_btn = ttk.Button(top, text="\u25b6 Start Monitoring", command=self._start_monitor,
                                     bootstyle="primary")
         self.start_btn.pack(side="right", padx=6)
+        self._tip(self.start_btn, "start_monitoring")
         self.status_badge = tk.Label(top, text="\u25cf Idle", font=FONT_BOLD, fg="#FFFFFF",
                                      padx=12, pady=3)
         self.status_badge.pack(side="right", padx=10)
@@ -2760,7 +2915,7 @@ class App(tb.Window):
                     "offers": self._page_offers, "unmatched": self._page_unmatched,
                     "emaillog": self._page_emaillog, "tenderlog": self._page_tenderlog,
                     "monitor": self._page_monitor, "rules": self._page_rules,
-                    "customlog": self._page_customlog}
+                    "customlog": self._page_customlog, "dashboard": self._page_dashboard}
         for _g, key, _label in PAGES:
             page = self.skin(tk.Frame(self.content), "bg")
             page.grid(row=0, column=0, sticky="nsew")
@@ -2799,6 +2954,8 @@ class App(tb.Window):
                           font=FONT_BOLD if active else FONT)
 
     def show_page(self, key):
+        if key == "dashboard" and not self.cfg.pm_on("links"):
+            key = "tenders"
         self.current_page = key
         label = next(l for _g, k, l in PAGES if k == key)
         self.page_title.config(text=label)
@@ -2850,7 +3007,199 @@ class App(tb.Window):
                        "stopped": (self.pal["danger"], "\u25cf Stopped")}[state]
         self.status_badge.config(bg=color, text=text, fg="#FFFFFF")
 
+    # ---------- optional project management ----------
+    def _tip(self, widget, key):
+        """Hover tip (shown after a short pause; Settings can turn them off)."""
+        text = gm_projects.TIPS.get(key)
+        if text and widget is not None:
+            gm_projectui.attach_tip(widget, text, lambda: self.cfg.hover_tips)
+        return widget
+
+    def _quick_start(self):
+        gm_projectui.show_quick_start(self)
+
+    def _mode_dialog(self):
+        """Asked once when a database is created: filing only, or with project management."""
+        win = tb.Toplevel(self)
+        win.title("How do you want to use GrepMail?")
+        win.transient(self)
+        win.resizable(False, False)
+        var = tk.StringVar(value="std")
+        result = {"v": "std"}
+        frm = ttk.Frame(win, padding=20)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="Choose how to use this database. You can change it later in "
+                            "Settings > Project Management.", wraplength=470, justify="left").pack(anchor="w")
+        for value, title, text in (
+                ("std", "Email filing only", "The same screens as GrepMail 2.2. Recommended if you only "
+                                             "need attachments saved and logged."),
+                ("pm", "Email filing with project management", "Adds project fields, links between projects, a "
+                                                               "Dashboard timeline and the critical path.")):
+            row = ttk.Frame(frm)
+            row.pack(fill="x", pady=(12, 0))
+            ttk.Radiobutton(row, text=title, value=value, variable=var).pack(anchor="w")
+            ttk.Label(row, text=text, wraplength=440, justify="left", bootstyle="secondary").pack(
+                anchor="w", padx=(24, 0))
+
+        def done():
+            result["v"] = var.get()
+            win.destroy()
+        ttk.Button(frm, text="Continue", bootstyle="primary", command=done).pack(anchor="e", pady=(18, 0))
+        win.protocol("WM_DELETE_WINDOW", done)
+        win.update_idletasks()
+        x = self.winfo_rootx() + max(0, (self.winfo_width() - win.winfo_width()) // 2)
+        y = self.winfo_rooty() + max(0, (self.winfo_height() - win.winfo_height()) // 3)
+        win.geometry("+%d+%d" % (x, y))
+        win.grab_set()
+        self.wait_window(win)
+        return result["v"]
+
+    def _apply_pm_mode(self):
+        """Shows or hides everything that belongs to project management, from the settings."""
+        c = self.cfg
+        fields, links = c.pm_on("fields"), c.pm_on("links")
+        if self.db:
+            if fields:
+                try:
+                    self.db.enable_project_columns()
+                except Exception as e:
+                    self._log_line("Project fields could not be prepared: %s" % e)
+            if self.db.project_view != fields:
+                self.db.project_view = fields
+                self.db.request_export(2.0, force=True)
+        if fields:
+            self.pm_form_frame.grid()
+            self.pm_filter_bar.pack(fill="x", pady=(0, 6), before=self.tenders_table)
+        else:
+            self.pm_form_frame.grid_remove()
+            self.pm_filter_bar.pack_forget()
+        if links:
+            self.pm_links_frame.grid()
+        else:
+            self.pm_links_frame.grid_remove()
+        self.tenders_table.show_columns(self.TENDER_PM_COLUMNS if fields else self.TENDER_BASE_COLUMNS)
+        row = self.nav_items["dashboard"][0]
+        if links:
+            row.pack(fill="x", before=self.nav_items["summary"][0])
+        else:
+            row.pack_forget()
+            if self.current_page == "dashboard":
+                self.show_page("tenders")
+        # the switches on the Settings page follow the configuration
+        for var, val in ((self.set_pm_master, c.pm_enabled), (self.set_pm_fields, c.pm_fields),
+                         (self.set_pm_links, c.pm_links and c.pm_fields),
+                         (self.set_pm_cpm, c.pm_cpm and c.pm_links and c.pm_fields)):
+            var.set(bool(val))
+        for cb in self.pm_sub_checks:
+            cb.configure(state="normal" if c.pm_enabled else "disabled")
+        if self.db:
+            self._refresh_tenders()
+            if links and self.current_page == "dashboard":
+                self.dash.refresh()
+
+    def _pm_changed(self, which):
+        """A project-management switch on the Settings page was clicked; applies at once."""
+        c = self.cfg
+        c.pm_enabled = self.set_pm_master.get()
+        c.pm_fields, c.pm_links, c.pm_cpm = (self.set_pm_fields.get(), self.set_pm_links.get(),
+                                             self.set_pm_cpm.get())
+        if which == "links" and c.pm_links:
+            c.pm_fields = True
+        if which == "cpm" and c.pm_cpm:
+            c.pm_fields = c.pm_links = True
+        if which == "master" and c.pm_enabled and not c.pm_fields:
+            c.pm_fields = c.pm_links = c.pm_cpm = True
+        if not c.pm_fields:
+            c.pm_links = c.pm_cpm = False
+        if not c.pm_links:
+            c.pm_cpm = False
+        c.save()
+        self._apply_pm_mode()
+
+    def _hover_changed(self):
+        self.cfg.hover_tips = bool(self.set_hover.get())
+        self.cfg.save()
+
+    def _guide_changed(self):
+        self.cfg.show_guide = bool(self.set_guide.get())
+        self.cfg.save()
+
+    def _page_dashboard(self, page):
+        self.dash = gm_projectui.DashboardView(page, self)
+        self.dash.pack(fill="both", expand=True)
+
+    def _refresh_dashboard(self):
+        if self.db and self.cfg.pm_on("links") and self.current_page == "dashboard":
+            self.dash.refresh()
+
+    def _open_project(self, ref):
+        """From the Dashboard: jumps to the reference in the References page."""
+        self.show_page("tenders")
+        self.pm_f_status.set("All")
+        self.pm_f_cat.set("All")
+        row = next((r for r in self.db.list_projects() if r["Reference"].upper() == ref.upper()), None)
+        if row and row["Status"] == gm_projects.STATUS_DONE:
+            self.pm_f_done.set(True)
+        self._refresh_tenders()
+        for iid, r in self.tenders_table.iid_map.items():
+            if r["Reference"].upper() == ref.upper():
+                self.tenders_table.tree.selection_set(iid)
+                self.tenders_table.tree.see(iid)
+                break
+
+    def _form_links_refresh(self):
+        tree = self.link_tree
+        tree.delete(*tree.get_children())
+        for i, (kind, to) in enumerate(self.form_links):
+            tree.insert("", "end", iid=str(i), text="%s  %s" % (kind, to))
+        self._link_options()
+
+    def _link_options(self):
+        own = self.tender_ref_var.get().strip().upper()
+        used = {to.upper() for _k, to in self.form_links}
+        opts = ([r[0] for r in self.db.list_tenders() if r[0].upper() != own and r[0].upper() not in used]
+                if self.db else [])
+        self.link_to_combo.configure(values=opts)
+        if self.link_to_var.get() not in opts:
+            self.link_to_var.set("")
+
+    def _add_form_link(self):
+        to, kind = self.link_to_var.get().strip(), self.link_type_var.get()
+        own = self.tender_ref_var.get().strip()
+        if not own:
+            messagebox.showinfo("Linked projects", "Enter the reference of this project first.")
+            return
+        if not to:
+            messagebox.showinfo("Linked projects", "Choose the project to link to.")
+            return
+        if kind == gm_projects.LINK_DEP:
+            base = [l for l in self.db.list_links() if l[0].upper() != own.upper()]
+            base += [(own, gm_projects.LINK_DEP, t) for k, t in self.form_links if k == gm_projects.LINK_DEP]
+            if gm_projects.would_create_cycle(base, own, to):
+                messagebox.showwarning("Circular link", "%s already depends on %s (directly or through other "
+                                       "projects), so this link would make a circle." % (to, own))
+                return
+        self.form_links.append((kind, to))
+        self._form_links_refresh()
+
+    def _remove_form_link(self):
+        for iid in sorted((int(i) for i in self.link_tree.selection()), reverse=True):
+            if iid < len(self.form_links):
+                del self.form_links[iid]
+        self._form_links_refresh()
+
+    def _refresh_pm_lists(self, info):
+        cats = sorted({p.get("Category", "") for p in info.values() if p.get("Category")}, key=str.lower)
+        self.pm_cat_combo.configure(values=cats)
+        self.pm_f_cat_combo.configure(values=["All"] + cats)
+        if self.pm_f_cat.get() not in ["All"] + cats:
+            self.pm_f_cat.set("All")
+
     # ---------- page: references ----------
+    TENDER_BASE_COLUMNS = ["Reference", "MailFolder", "Scope", "LocalPath", "Deadline", "DaysLeft", "Folder"]
+    TENDER_PM_COLUMNS = ["Reference", "ProjectName", "Owner", "Category", "Status", "MailFolder", "Scope",
+                         "LocalPath", "StartDate", "Deadline", "DaysLeft", "Links", "Folder"]
+
     def _page_tenders(self, page):
         self.tender_ref_var = tk.StringVar()
         self.outlook_folder_var = tk.StringVar()
@@ -2865,18 +3214,20 @@ class App(tb.Window):
         e = ttk.Entry(form, textvariable=self.tender_ref_var)
         e.grid(row=0, column=1, columnspan=2, sticky="ew")
         self._hinted(e, self.tender_ref_var, "Text that appears in the email subject, e.g. a tender, PO or project code")
+        self._tip(e, "reference")
         self._label(form, "Search").grid(row=1, column=0, sticky="w", pady=5)
         rb = self.skin(tk.Frame(form), "bg")
         rb.grid(row=1, column=1, columnspan=2, sticky="w")
         for value, text in ((SCOPE_SUB, "Subfolders only (default)"),
                             (SCOPE_SUB_INBOX, "Subfolders and Inbox"),
                             (SCOPE_INBOX, "Inbox only")):
-            ttk.Radiobutton(rb, text=text, value=value, variable=self.scope_var,
-                            command=self._scope_changed).pack(side="left", padx=(0, 18))
+            self._tip(ttk.Radiobutton(rb, text=text, value=value, variable=self.scope_var,
+                                      command=self._scope_changed), "scope").pack(side="left", padx=(0, 18))
         self._label(form, "Mail Folder").grid(row=2, column=0, sticky="w", pady=5)
         e = ttk.Entry(form, textvariable=self.outlook_folder_var, state="readonly")
         e.grid(row=2, column=1, sticky="ew")
         self._hinted(e, self.outlook_folder_var, "The folder to watch (it is read together with the folders inside it)")
+        self._tip(e, "mailfolder")
         self.choose_folder_btn = ttk.Button(form, text="Choose Folder...", command=self._browse_mail_folder,
                                             bootstyle="secondary-outline")
         self.choose_folder_btn.grid(row=2, column=2, padx=(8, 0), sticky="ew")
@@ -2884,6 +3235,7 @@ class App(tb.Window):
         e = ttk.Entry(form, textvariable=self.tender_path_var)
         e.grid(row=3, column=1, sticky="ew")
         self._hinted(e, self.tender_path_var, "Folder on this computer where the attachments are saved")
+        self._tip(e, "localpath")
         ttk.Button(form, text="Browse...", command=self._browse_tender_path,
                    bootstyle="secondary-outline").grid(row=3, column=2, padx=(8, 0), sticky="ew")
         self._label(form, "Deadline").grid(row=4, column=0, sticky="w", pady=5)
@@ -2891,31 +3243,108 @@ class App(tb.Window):
         dl.grid(row=4, column=1, columnspan=2, sticky="w")
         self.deadline_field = DateField(dl)
         self.deadline_field.pack(side="left")
+        self._tip(self.deadline_field.entry, "deadline")
         self._label(dl, "Optional. Used for the due-soon and past-deadline warnings.",
                     role="muted", font=("Segoe UI", 9)).pack(side="left", padx=(14, 0))
+        # --- optional project fields and links (shown only when project management is on)
+        self.pm_name_var, self.pm_owner_var = tk.StringVar(), tk.StringVar()
+        self.pm_cat_var, self.pm_notes_var = tk.StringVar(), tk.StringVar()
+        self.pm_status_var = tk.StringVar(value=gm_projects.STATUS_ACTIVE)
+        self.form_links = []
+        pf = self.skin(tk.Frame(form), "bg")
+        self._form_frames.add(pf)
+        pf.grid(row=5, column=0, columnspan=3, sticky="ew")
+        pf.columnconfigure(0, minsize=140)
+        self.pm_form_frame = pf
+        for col in (1, 3, 5):
+            pf.columnconfigure(col, weight=1)
+        self._label(pf, "Project Name").grid(row=0, column=0, sticky="w", pady=4)
+        self._tip(ttk.Entry(pf, textvariable=self.pm_name_var), "project_name").grid(row=0, column=1, sticky="ew")
+        self._label(pf, "Owner").grid(row=0, column=2, sticky="w", padx=(16, 8))
+        self._tip(ttk.Entry(pf, textvariable=self.pm_owner_var), "owner").grid(row=0, column=3, sticky="ew")
+        self._label(pf, "Category").grid(row=0, column=4, sticky="w", padx=(16, 8))
+        self.pm_cat_combo = ttk.Combobox(pf, textvariable=self.pm_cat_var, values=[])
+        self._tip(self.pm_cat_combo, "category").grid(row=0, column=5, sticky="ew")
+        self._label(pf, "Start Date").grid(row=1, column=0, sticky="w", pady=4)
+        self.pm_start_field = DateField(pf)
+        self.pm_start_field.grid(row=1, column=1, sticky="w")
+        self._tip(self.pm_start_field.entry, "start_date")
+        self._label(pf, "Status").grid(row=1, column=2, sticky="w", padx=(16, 8))
+        self._tip(ttk.Combobox(pf, textvariable=self.pm_status_var, values=gm_projects.STATUSES, state="readonly"),
+                  "status").grid(row=1, column=3, sticky="ew")
+        self._label(pf, "Notes").grid(row=1, column=4, sticky="w", padx=(16, 8))
+        self._tip(ttk.Entry(pf, textvariable=self.pm_notes_var), "notes").grid(row=1, column=5, sticky="ew")
+        lf = self.skin(tk.Frame(form), "bg")
+        self._form_frames.add(lf)
+        lf.grid(row=6, column=0, columnspan=3, sticky="ew")
+        lf.columnconfigure(0, minsize=140)
+        lf.columnconfigure(1, weight=1)
+        self.pm_links_frame = lf
+        self._label(lf, "Linked Projects").grid(row=0, column=0, sticky="nw", pady=5)
+        lr = self.skin(tk.Frame(lf), "bg")
+        self._form_frames.add(lr)
+        lr.grid(row=0, column=1, sticky="w")
+        self.link_type_var, self.link_to_var = tk.StringVar(value=gm_projects.LINK_DEP), tk.StringVar()
+        self._tip(ttk.Combobox(lr, textvariable=self.link_type_var, values=gm_projects.LINK_TYPES,
+                               state="readonly", width=14), "link_type").pack(side="left")
+        self.link_to_combo = ttk.Combobox(lr, textvariable=self.link_to_var, values=[], state="readonly", width=26,
+                                          postcommand=self._link_options)
+        self._tip(self.link_to_combo, "link_to").pack(side="left", padx=8)
+        self._tip(ttk.Button(lr, text="Add link", command=self._add_form_link, bootstyle="secondary-outline"),
+                  "link_add").pack(side="left")
+        ttk.Button(lr, text="Remove selected", command=self._remove_form_link,
+                   bootstyle="secondary-outline").pack(side="left", padx=8)
+        self.link_tree = ttk.Treeview(lf, show="tree", height=2, selectmode="extended")
+        self.link_tree.grid(row=1, column=1, sticky="ew", pady=(2, 0))
         btns = self.skin(tk.Frame(form), "bg")
-        btns.grid(row=5, column=0, columnspan=3, sticky="w", pady=(10, 0))
-        ttk.Button(btns, text="Add / Update", command=self._add_update_tender,
-                   bootstyle="primary").pack(side="left", padx=(0, 8))
+        btns.grid(row=7, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        self._tip(ttk.Button(btns, text="Add / Update", command=self._add_update_tender,
+                             bootstyle="primary"), "add_update").pack(side="left", padx=(0, 8))
         ttk.Button(btns, text="Clear", command=self._clear_tender_form,
                    bootstyle="secondary-outline").pack(side="left")
         self._label(form, "Subfolders only: the chosen folder and the folders inside it.   "
                           "Subfolders and Inbox: the same, plus mail sitting directly in the Inbox.   "
                           "Inbox only: just the Inbox (no folder to choose).",
                     role="muted", font=("Segoe UI", 9), wraplength=860, justify="left").grid(
-            row=6, column=0, columnspan=3, sticky="w", pady=(10, 0))
+            row=8, column=0, columnspan=3, sticky="w", pady=(10, 0))
 
         self.tenders_table = self._table(
-            page, ["Reference", "MailFolder", "Scope", "LocalPath", "Deadline", "DaysLeft", "Folder"],
-            widths=[115, 140, 130, 170, 85, 85, 150], refresh_cb=self._refresh_tenders,
+            page, self.TENDER_PM_COLUMNS,
+            widths=[115, 150, 110, 100, 90, 140, 130, 170, 90, 85, 80, 200, 150], refresh_cb=self._refresh_tenders,
             headings={"MailFolder": "Mail Folder", "Scope": "Search", "LocalPath": "Local Path",
-                      "DaysLeft": "Days Left", "Folder": "Local Path Status"},
+                      "DaysLeft": "Days Left", "Folder": "Local Path Status", "ProjectName": "Project Name",
+                      "StartDate": "Start Date", "Links": "Linked Projects"},
+            display=self.TENDER_BASE_COLUMNS,
             buttons=[("Delete selected", self._delete_tender, "danger-outline"),
                      ("Check folders", self._check_folders, "secondary-outline"),
                      ("Create missing folders", self._create_missing_folders, "secondary-outline")],
             tag_fn=self._tender_tags)
         self.tenders_table.pack(fill="both", expand=True)
         self.tenders_table.tree.bind("<<TreeviewSelect>>", self._on_tender_select)
+        self._tip(self.tenders_table.button_widgets["Check folders"], "check_folders")
+        self._tip(self.tenders_table.button_widgets["Create missing folders"], "create_folders")
+        # filters of the project columns (packed above the table when project management is on)
+        self.pm_f_status, self.pm_f_cat = tk.StringVar(value="All"), tk.StringVar(value="All")
+        self.pm_f_done = tk.BooleanVar(value=False)
+        self.pm_hidden_var = tk.StringVar()
+        fb = self.skin(tk.Frame(page), "bg")
+        self._form_frames.add(fb)
+        self.pm_filter_bar = fb
+        self._label(fb, "Status").pack(side="left")
+        c1 = ttk.Combobox(fb, textvariable=self.pm_f_status, values=["All"] + gm_projects.STATUSES,
+                          state="readonly", width=12)
+        c1.pack(side="left", padx=(6, 14))
+        c1.bind("<<ComboboxSelected>>", lambda e: self._refresh_tenders())
+        self._tip(c1, "filter_status")
+        self._label(fb, "Category").pack(side="left")
+        self.pm_f_cat_combo = ttk.Combobox(fb, textvariable=self.pm_f_cat, values=["All"], state="readonly", width=16)
+        self.pm_f_cat_combo.pack(side="left", padx=(6, 14))
+        self.pm_f_cat_combo.bind("<<ComboboxSelected>>", lambda e: self._refresh_tenders())
+        self._tip(self.pm_f_cat_combo, "filter_category")
+        self._tip(ttk.Checkbutton(fb, text="Show completed", variable=self.pm_f_done, bootstyle="round-toggle",
+                                  command=self._refresh_tenders), "show_completed").pack(side="left")
+        self._label(fb, "", role="muted", font=("Segoe UI", 9), textvariable=self.pm_hidden_var).pack(
+            side="left", padx=(14, 0))
 
     # ---------- page: keywords ----------
     def _page_keywords(self, page):
@@ -2929,6 +3358,7 @@ class App(tb.Window):
         e = ttk.Entry(form, textvariable=self.kw_var)
         e.grid(row=0, column=1, sticky="ew")
         self._hinted(e, self.kw_var, "A word or phrase in the sender's new text that marks the email as relevant, e.g. quotation")
+        self._tip(e, "keyword")
         e.bind("<Return>", lambda ev: self._add_keyword())
         ttk.Button(form, text="Add Keyword", command=self._add_keyword, bootstyle="primary").grid(
             row=0, column=2, padx=(8, 0))
@@ -2965,6 +3395,13 @@ class App(tb.Window):
         self.set_macro = tk.StringVar(value={"allow": "Allow", "flag": "Allow and Flag",
                                              "block": "Block"}[c.macro_mode])
         self.set_markweb = tk.BooleanVar(value=c.mark_web)
+        self.set_hover = tk.BooleanVar(value=c.hover_tips)
+        self.set_guide = tk.BooleanVar(value=c.show_guide)
+        self.set_pm_master = tk.BooleanVar(value=c.pm_enabled)
+        self.set_pm_fields = tk.BooleanVar(value=c.pm_fields)
+        self.set_pm_links = tk.BooleanVar(value=c.pm_links)
+        self.set_pm_cpm = tk.BooleanVar(value=c.pm_cpm)
+        self.pm_sub_checks = []
 
         nb = ttk.Notebook(page)
         nb.pack(fill="both", expand=True)
@@ -2999,12 +3436,20 @@ class App(tb.Window):
             self._label(f, text).grid(row=r, column=0, sticky="w", pady=6, padx=(0, 20))
             sticky = "ew" if isinstance(widget, ttk.Entry) and not isinstance(widget, ttk.Spinbox) else "w"
             widget.grid(row=r, column=1, sticky=sticky)
+            self._tip(widget, {"Poll Interval (seconds)": "poll", "Warning Days": "warn_days",
+                               "Reference Pattern (regex)": "regex", "Wording (comma separated)": "phrases"}.get(text))
             if hint:
                 self._hinted(widget, hint[0], hint[1])
             r += 1
-        for text, var in (("Pop-up Alerts", self.set_toasts), ("Check Inbox for unmatched mail", self.set_root)):
+        for text, var, cmd, tip in (("Pop-up Alerts", self.set_toasts, None, None),
+                                    ("Check Inbox for unmatched mail", self.set_root, None, "scan_root"),
+                                    ("Show hover tips", self.set_hover, self._hover_changed, "hover_tips"),
+                                    ("Quick Start Guide for new databases", self.set_guide,
+                                     self._guide_changed, "show_guide")):
             self._label(f, text).grid(row=r, column=0, sticky="w", pady=6)
-            ttk.Checkbutton(f, variable=var, bootstyle="round-toggle").grid(row=r, column=1, sticky="w")
+            cb = ttk.Checkbutton(f, variable=var, bootstyle="round-toggle", command=cmd)
+            cb.grid(row=r, column=1, sticky="w")
+            self._tip(cb, tip)
             r += 1
         note(f, "The pattern and wording only spot emails that look like project mail but match no "
                 "reference (Unmatched). \"Check Inbox for unmatched mail\" also reads such mail in the Inbox. "
@@ -3018,6 +3463,7 @@ class App(tb.Window):
         cb = ttk.Combobox(f, textvariable=self.set_provider, values=provs, state="readonly", width=34)
         cb.grid(row=r, column=1, sticky="w")
         cb.bind("<<ComboboxSelected>>", lambda e: self._provider_changed())
+        self._tip(cb, "provider")
         r += 1
         self.imap_frame = self.skin(tk.Frame(f), "bg")
         self._form_frames.add(self.imap_frame)
@@ -3044,6 +3490,7 @@ class App(tb.Window):
         e = ttk.Entry(g, textvariable=self.set_pass, show="*", width=40)
         e.grid(row=3, column=1, sticky="w")
         self._hinted(e, self.set_pass, "App password (stored in the system's secure store)")
+        self._tip(e, "password")
         self.preset_note = self._label(g, "", role="muted", font=("Segoe UI", 9), wraplength=780, justify="left")
         self.preset_note.grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
         r += 1
@@ -3072,13 +3519,15 @@ class App(tb.Window):
         self._label(f, "Virus scanner").grid(row=0, column=0, sticky="w", pady=6)
         self.scan_status_label = self._label(f, "%s" % scanner.name)
         self.scan_status_label.grid(row=0, column=1, sticky="w")
-        for r, (text, var) in enumerate((("Scan attachments before saving", self.set_scan),
-                                         ("Hold files if no scanner is available", self.set_require)), start=1):
+        for r, (text, var, tip) in enumerate((("Scan attachments before saving", self.set_scan, "scan"),
+                                              ("Hold files if no scanner is available", self.set_require,
+                                               "require_scan")), start=1):
             self._label(f, text).grid(row=r, column=0, sticky="w", pady=6)
-            ttk.Checkbutton(f, variable=var, bootstyle="round-toggle").grid(row=r, column=1, sticky="w")
+            self._tip(ttk.Checkbutton(f, variable=var, bootstyle="round-toggle"), tip).grid(
+                row=r, column=1, sticky="w")
         self._label(f, "Macro-enabled files").grid(row=3, column=0, sticky="w", pady=6)
-        ttk.Combobox(f, textvariable=self.set_macro, values=["Allow", "Allow and Flag", "Block"],
-                     state="readonly", width=18).grid(row=3, column=1, sticky="w")
+        self._tip(ttk.Combobox(f, textvariable=self.set_macro, values=["Allow", "Allow and Flag", "Block"],
+                               state="readonly", width=18), "macro").grid(row=3, column=1, sticky="w")
         self._label(f, "Mark macro files as from the internet").grid(row=4, column=0, sticky="w", pady=6)
         ttk.Checkbutton(f, variable=self.set_markweb, bootstyle="round-toggle").grid(row=4, column=1, sticky="w")
         bar = self.skin(tk.Frame(f), "bg")
@@ -3092,6 +3541,28 @@ class App(tb.Window):
                 "folder next to the database. 'Allow and Flag' saves other macro-enabled files and marks "
                 "them in the Saved Files register. No scan can guarantee a file is safe: do not enable "
                 "macros in files you do not trust.", 6)
+
+        # --- Project management (optional; applies as soon as a switch is clicked)
+        f = tab("Project Management")
+        for r, (text, var, which, tip) in enumerate((
+                ("Use project management", self.set_pm_master, "master", "pm_master"),
+                ("Project fields", self.set_pm_fields, "fields", "pm_fields"),
+                ("Linked projects and Dashboard", self.set_pm_links, "links", "pm_links"),
+                ("Critical path and float", self.set_pm_cpm, "cpm", "pm_cpm"))):
+            self._label(f, text, font=FONT_BOLD if which == "master" else FONT).grid(
+                row=r, column=0, sticky="w", pady=6)
+            cb = ttk.Checkbutton(f, variable=var, bootstyle="round-toggle",
+                                 command=lambda w=which: self._pm_changed(w))
+            cb.grid(row=r, column=1, sticky="w")
+            self._tip(cb, tip)
+            if which != "master":
+                self.pm_sub_checks.append(cb)
+        note(f, "Off by default. With it off, GrepMail looks and works exactly as before. Project fields adds "
+                "Project Name, Owner, Category, Status, Notes and Start Date to each reference, with filters. "
+                "Linked projects adds links (Depends on, Related to, Part of) and the Dashboard timeline. "
+                "Critical path calculates projected dates and float from the links. A Completed project is "
+                "only hidden from the list: its emails are still saved. These switches are stored on this "
+                "computer only and apply at once.", 4)
 
         ttk.Button(page, text="Save settings", command=self._save_settings, bootstyle="primary").pack(
             anchor="w", pady=(12, 0))
@@ -3230,8 +3701,8 @@ class App(tb.Window):
         sp = self.skin(tk.Frame(f), "bg")
         sp.grid(row=1, column=1, sticky="w")
         for label, val in SEPARATOR_CHOICES:
-            ttk.Checkbutton(sp, text=label, variable=self.sep_vars[val],
-                            bootstyle="round-toggle").pack(side="left", padx=(0, 12))
+            self._tip(ttk.Checkbutton(sp, text=label, variable=self.sep_vars[val],
+                                      bootstyle="round-toggle"), "separators").pack(side="left", padx=(0, 12))
         self._label(f, "Custom separator").grid(row=2, column=0, sticky="w", pady=5)
         ce = ttk.Entry(f, textvariable=self.sep_custom, width=14)
         ce.grid(row=2, column=1, sticky="w")
@@ -3240,6 +3711,7 @@ class App(tb.Window):
         e = ttk.Entry(f, textvariable=self.fmt_var)
         e.grid(row=3, column=1, sticky="ew")
         self._hinted(e, self.fmt_var, "Use {Sender} {Reference} {Date} {Attachment Name}, e.g. {Sender} {Attachment Name}")
+        self._tip(e, "file_format")
         self._label(f, "Preview").grid(row=4, column=0, sticky="w", pady=5)
         self._label(f, "", font=FONT_BOLD, textvariable=self.preview_var).grid(row=4, column=1, sticky="w")
         for v in [self.fmt_var, self.sep_custom] + list(self.sep_vars.values()):
@@ -3264,6 +3736,7 @@ class App(tb.Window):
         e.grid(row=0, column=1, sticky="ew")
         e.bind("<Return>", lambda ev: self._add_exclusion())
         self._hinted(e, self.excl_var, "Emails whose subject contains this are never saved, e.g. clarification")
+        self._tip(e, "exclusion")
         ttk.Button(g, text="Add Word", command=self._add_exclusion, bootstyle="primary").grid(
             row=0, column=2, padx=(8, 0))
         self.excl_table = self._table(
@@ -3440,7 +3913,7 @@ class App(tb.Window):
 
     # ---------- refreshers ----------
     def _refresh_all(self):
-        for fn in (self._refresh_tenders, self._refresh_keywords, self._refresh_exclusions,
+        for fn in (self._refresh_tenders, self._refresh_dashboard, self._refresh_keywords, self._refresh_exclusions,
                    self._refresh_custom_log, self._refresh_summary,
                    self._refresh_offers, self._refresh_unmatched, self._refresh_email_log,
                    self._refresh_tender_log):
@@ -3454,7 +3927,7 @@ class App(tb.Window):
                  "emaillog": self._refresh_email_log, "tenderlog": self._refresh_tender_log,
                  "offers": self._refresh_offers, "unmatched": self._refresh_unmatched,
                  "summary": self._refresh_summary, "customlog": self._refresh_custom_log,
-                 "rules": self._refresh_exclusions}
+                 "rules": self._refresh_exclusions, "dashboard": self._refresh_dashboard}
         current = getattr(self, "current_page", None)
         for n in names:
             if n not in table:
@@ -3468,6 +3941,8 @@ class App(tb.Window):
                 pass
 
     def _tender_tags(self, r):
+        if r.get("Status") == gm_projects.STATUS_DONE:
+            return ("past",)
         if r.get("Folder") not in ("OK", "", "Not checked"):
             return ("bad",)
         left = r.get("DaysLeft")
@@ -3481,15 +3956,42 @@ class App(tb.Window):
     def _refresh_tenders(self):
         if not self.db:
             return
-        rows = []
+        fields = self.cfg.pm_on("fields")
+        info, out_l, in_l = {}, {}, {}
+        if fields:
+            info = {p["Reference"].upper(): p for p in self.db.list_projects()}
+            if self.cfg.pm_on("links"):
+                for a, kind, b in self.db.list_links():
+                    out_l.setdefault(a.upper(), []).append((kind, b))
+                    in_l.setdefault(b.upper(), []).append((gm_projects.LINK_REVERSE[kind], a))
+        rows, hidden = [], 0
         scopes = self.db.tender_scopes()
         for ref, path, outlook_folder, deadline in self.db.list_tenders():
             left = days_left(deadline)
-            rows.append({"Reference": ref, "MailFolder": outlook_folder,
-                         "Scope": scopes.get(ref.upper(), SCOPE_SUB), "LocalPath": path,
-                         "Deadline": deadline, "DaysLeft": "" if left is None else left,
-                         "Folder": self.folder_status.get(ref.upper(), "Not checked")})
+            row = {"Reference": ref, "MailFolder": outlook_folder,
+                   "Scope": scopes.get(ref.upper(), SCOPE_SUB), "LocalPath": path,
+                   "Deadline": deadline, "DaysLeft": "" if left is None else left,
+                   "Folder": self.folder_status.get(ref.upper(), "Not checked")}
+            if fields:
+                p = info.get(ref.upper(), {})
+                row.update({k: p.get(k, "") for k in ("ProjectName", "Owner", "Category", "Notes", "StartDate")})
+                row["Status"] = p.get("Status", gm_projects.STATUS_ACTIVE)
+                row["_out"] = list(out_l.get(ref.upper(), []))
+                row["Links"] = "; ".join(["%s %s" % (k, b) for k, b in row["_out"]]
+                                         + ["%s %s" % (k, a) for k, a in in_l.get(ref.upper(), [])])
+                st, cat = self.pm_f_status.get(), self.pm_f_cat.get()
+                if (st != "All" and row["Status"] != st) or (cat != "All" and row["Category"] != cat):
+                    continue
+                if (row["Status"] == gm_projects.STATUS_DONE and st != gm_projects.STATUS_DONE
+                        and not self.pm_f_done.get()):
+                    hidden += 1
+                    continue
+            rows.append(row)
         self.tenders_table.set_rows(rows)
+        if fields:
+            self._refresh_pm_lists(info)
+            self.pm_hidden_var.set(("%d completed hidden (still monitored)" % hidden)
+                                   if hidden else "")
 
     def _refresh_keywords(self):
         if self.db:
@@ -3622,15 +4124,41 @@ class App(tb.Window):
         self._scope_changed()
         self.tender_path_var.set("")
         self.deadline_field.set("")
+        self.pm_name_var.set("")
+        self.pm_owner_var.set("")
+        self.pm_cat_var.set("")
+        self.pm_notes_var.set("")
+        self.pm_status_var.set(gm_projects.STATUS_ACTIVE)
+        self.pm_start_field.set("")
+        self.form_links = []
+        self._form_links_refresh()
 
     def _add_update_tender(self):
         if not self._need_db():
             return
+        ref = self.tender_ref_var.get().strip()
+        fields, links = self.cfg.pm_on("fields"), self.cfg.pm_on("links")
+        if fields:
+            start_text = self.pm_start_field.get()
+            start, end = parse_date(start_text), parse_date(self.deadline_field.get())
+            if start_text and start is None:
+                messagebox.showerror("Error", "Start date must be a date like 2026-12-31")
+                return
+            if start and end and start > end:
+                messagebox.showerror("Error", "The start date is after the deadline.")
+                return
         try:
             self.db.add_or_update_tender(
                 self.tender_ref_var.get(), self.tender_path_var.get(),
                 self.outlook_folder_var.get(), self.deadline_field.get(),
                 scope=self.scope_var.get())
+            if fields:
+                self.db.set_project_info(ref, {
+                    "ProjectName": self.pm_name_var.get(), "Owner": self.pm_owner_var.get(),
+                    "Category": self.pm_cat_var.get(), "Status": self.pm_status_var.get(),
+                    "Notes": self.pm_notes_var.get(), "StartDate": self.pm_start_field.get()})
+            if links:
+                self.db.set_links(ref, self.form_links)
         except Exception as e:
             messagebox.showerror("Error", str(e))
             return
@@ -3658,6 +4186,16 @@ class App(tb.Window):
             self.outlook_folder_var.set(sel[0]["MailFolder"])
             self.tender_path_var.set(sel[0]["LocalPath"])
             self.deadline_field.set(sel[0]["Deadline"])
+            if self.cfg.pm_on("fields"):
+                row = sel[0]
+                self.pm_name_var.set(row.get("ProjectName", ""))
+                self.pm_owner_var.set(row.get("Owner", ""))
+                self.pm_cat_var.set(row.get("Category", ""))
+                self.pm_status_var.set(row.get("Status", gm_projects.STATUS_ACTIVE))
+                self.pm_notes_var.set(row.get("Notes", ""))
+                self.pm_start_field.set(row.get("StartDate", ""))
+                self.form_links = list(row.get("_out", []))
+                self._form_links_refresh()
 
     def _check_folders(self):
         if not self._need_db():

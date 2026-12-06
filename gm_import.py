@@ -24,7 +24,16 @@ _REF_COLS = {
     "mailfolder": ("mailfolder", "outlookfolder"),
     "deadline": ("deadline", "duedate"),
     "scope": ("scope",),
+    # optional project columns (GrepMail 2.3 with project management); ignored when absent
+    "projectname": ("projectname", "project"),
+    "owner": ("owner",),
+    "category": ("category",),
+    "status": ("status",),
+    "notes": ("notes",),
+    "startdate": ("startdate", "start"),
 }
+_PROJECT_KEYS = (("projectname", "ProjectName"), ("owner", "Owner"), ("category", "Category"),
+                 ("status", "Status"), ("notes", "Notes"), ("startdate", "StartDate"))
 _HEADER_WORDS = {n for names in _REF_COLS.values() for n in names} | {"keyword", "keywords", "word", "words"}
 
 
@@ -61,6 +70,7 @@ def refs_from_rows(rows):
     if not rows:
         return []
     idx = {"reference": 0, "localpath": 1, "mailfolder": 2, "deadline": 3, "scope": None}
+    idx.update({k: None for k, _ in _PROJECT_KEYS})
     if _is_header(rows[0]):
         head = [_key(h) for h in rows[0]]
         rows = rows[1:]
@@ -77,9 +87,11 @@ def refs_from_rows(rows):
             folder = clean(cell("mailfolder"))
             if _key(folder) in _PLACEHOLDERS:          # a leftover column title typed as a value
                 folder = ""
-            out.append({"Reference": clean(cell("reference")), "LocalPath": clean(cell("localpath")),
-                        "MailFolder": folder, "Deadline": cell("deadline"),
-                        "Scope": clean(cell("scope"))})
+            row = {"Reference": clean(cell("reference")), "LocalPath": clean(cell("localpath")),
+                   "MailFolder": folder, "Deadline": cell("deadline"), "Scope": clean(cell("scope"))}
+            for key, name in _PROJECT_KEYS:
+                row[name] = clean(cell(key)) if key != "startdate" else cell(key)
+            out.append(row)
     return out
 
 
@@ -125,9 +137,11 @@ def read_sqlite(path):
                 return [dict(r) for r in con.execute('SELECT * FROM "%s"' % name)]
             except sqlite3.Error:
                 return []
-        refs = [{"Reference": clean(r.get("Reference")), "LocalPath": clean(r.get("LocalPath")),
-                 "MailFolder": clean(r.get("MailFolder")), "Deadline": r.get("Deadline"),
-                 "Scope": clean(r.get("Scope"))} for r in table("References") if clean(r.get("Reference"))]
+        refs = [dict({"Reference": clean(r.get("Reference")), "LocalPath": clean(r.get("LocalPath")),
+                      "MailFolder": clean(r.get("MailFolder")), "Deadline": r.get("Deadline"),
+                      "Scope": clean(r.get("Scope"))},
+                     **{name: clean(r.get(name)) for _k, name in _PROJECT_KEYS})
+                for r in table("References") if clean(r.get("Reference"))]
         kws = [clean(r.get("Keyword")) for r in table("Keywords") if clean(r.get("Keyword"))]
         excl = [clean(r.get("Word")) for r in table("Exclusions") if clean(r.get("Word"))]
     finally:

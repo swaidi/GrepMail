@@ -1,4 +1,4 @@
-# GrepMail 2.0
+# GrepMail 2.3
 
 Monitors a mailbox and saves tender attachments into one local folder per reference.
 Everything is recorded in a SQLite database (`GrepMail.db`); an Excel view (`GrepMail.xlsx`) is generated next to it and refreshed automatically (References, Keywords, Exclusions, Email Log,
@@ -53,6 +53,20 @@ GrepMail checks the latest GitHub release once a day (Settings > Startup turns i
 
 **File > Import References and Keywords...** copies the Reference and Keyword lists (and exclusion words, when present) from another file into the open database. A preview shows what will be added or updated before anything is written; the source file is never changed.
 Supported files: Excel (`.xlsx`, `.xlsm`) with or without a header row, CSV, and another `GrepMail.db`. Without a header row, columns are read as Reference, Local Path, Mail Folder, Deadline. A reference with no mail folder is imported as *Inbox Only*. `tools/import_data.py` offers the same import from the command line.
+
+## Project management (optional)
+
+Project management is off by default, so existing databases and workflows are unchanged. Choose it when creating a new database ("Email filing with project management"), or turn it on later under **Settings > Project Management**. The setting is stored per user on that computer.
+
+- **Project fields:** Project Name, Owner, Category, Status (Active, On Hold, Completed), Notes and Start Date, with Status and Category filters. Completed projects are hidden from the list by default but remain monitored.
+- **Linked projects and Dashboard:** link projects as Depends on, Related to or Part of; the Dashboard shows a timeline of all projects.
+- **Critical path and float:** calculated from "Depends on" links, with projected dates, slip and link conflicts.
+
+Email judging and file saving are not affected by these options. Imports accept the optional project columns.
+
+## Quick Start Guide and hover tips
+
+**Help > Quick Start Guide...** explains each page for the current platform. It opens after a new database is created unless disabled in Settings. Hover tips appear after a short delay and can be turned off in Settings.
 
 ## License
 Copyright © 2026 Swaidi (trading as A.T.Grep).
